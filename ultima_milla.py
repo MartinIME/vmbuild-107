@@ -328,3 +328,13 @@ def propuestas(prog, cams, W, ch):
         p["etapas_afectadas"] = int((p["sim"]["etapas"].npt > 0.01).sum())
         p["fin_h"] = float(p["sim"]["etapas"].fin.max())
     return base, [con, nor, opt]
+
+
+def riesgo_esperado(prog, cams, wf, ch):
+    """Suma de probabilidad x costo de NPT de cada alerta del workflow (sin actuar)."""
+    filas = []
+    for r in wf.itertuples():
+        b = simular(prog, cams, evento(r))
+        filas.append({"contingencia": r.contingencia, "prob": float(r.probabilidad), "npt": b["npt"],
+                      "esperado": float(r.probabilidad) * b["npt"] * ch})
+    return pd.DataFrame(filas)
