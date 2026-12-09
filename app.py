@@ -1,159 +1,360 @@
-"""Vaca Muerta Build · L07 Abastecimiento de arena por etapa — Streamlit + IA.
-
-Logística modelada:
-  planta de arena --(camión, distancia y clima)--> acopio a granel (sand pile) en locación
-  --(pala mecánica + cinta)--> equipos de fractura.
-Regla: una etapa arranca solo si toda su arena (de cada malla) está en el pile.
-Si la pala + cinta no alcanza el ritmo de la etapa, el bombeo se estira (NPT por alimentación).
-
-Correr local:   pip install -r requirements.txt  ->  streamlit run app.py
-IA (opcional):  secret ANTHROPIC_API_KEY. Sin clave funciona con un intérprete simple.
-Datos ficticios del kit (carpeta data/) o CSV propios desde la barra lateral.
+"""SandOps · L07 — Plataforma de inteligencia operacional para el abastecimiento de arena por etapa.
+Vaca Muerta Build 2026. Todos los datos y costos son SIMULADOS.
+Motor determinista: engine.py · Agente IA con herramientas: agent.py
 """
-import json, math, re
-from pathlib import Path
+import html
 import pandas as pd
 import plotly.graph_objects as go
 import streamlit as st
+import engine as E
+import agent as A
 
-st.set_page_config(page_title="L07 · Arena por etapa", layout="wide")
-DATA = Path(__file__).parent / "data"
-T0 = pd.Timestamp("2026-12-10 06:00")
-TIPOS = {"malla100": "malla100_t", "malla4070": "malla4070_t"}
-NOMBRE = {"malla100": "malla 100", "malla4070": "malla 40/70"}
-CAMION_T = 30
-DIST_BASE_KM = 110          # distancia con la que se programaron los ETA del archivo
-VEL_KMH = 50                # velocidad media efectiva del camión cargado
-CLIMA = {                   # factor sobre el tiempo de viaje, factor sobre la capacidad de pala + cinta
-    "Bueno": (1.0, 1.0),
-    "Viento / polvo (visibilidad reducida)": (1.25, 0.95),
-    "Lluvia / barro en caminos internos": (1.6, 0.85),
-    "Nieve o ruta con corte parcial": (2.2, 0.8),
-}
+st.set_page_config(page_title="SandOps · L07", layout="wide", initial_sidebar_state="collapsed")
+ss = st.session_state
+for k, v in {"cont": [], "view": "Original", "approved": False, "demo": None, "chat": [], "pendiente": None}.items():
+    ss.setdefault(k, v)
+if ss.pendiente is not None:          # contingencias que activó el agente en la vuelta anterior
+    ss.cont, ss.pendiente, ss.view, ss.approved = ss.pendiente, None, "Original", False
 
+# ------------------------------------------------------------------ estilo
+st.markdown("""<style>
+@import url('https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700;800&family=JetBrains+Mono:wght@500&display=swap');
+:root{--bg:#0a0f1a;--pn:#111827;--pn2:#0f172a;--ln:#1f2a3d;--tx:#e6edf7;--mu:#8b9bb4;--ok:#22c55e;--wa:#f59e0b;--bd:#ef4444;--ac:#38bdf8;--cu:#f97316;--sa:#eab308}
+html,body,[data-testid=stAppViewContainer],.stApp{background:var(--bg)!important;color:var(--tx);font-family:Inter,system-ui,sans-serif}
+header[data-testid=stHeader],#MainMenu,footer,[data-testid=stToolbar],[data-testid=stDecoration]{display:none!important}
+.block-container{padding:0.8rem 1.4rem 1rem!important;max-width:1500px}
+h1,h2,h3,h4,p,label,span,div{color:var(--tx)}
+[data-testid=stSidebar]{background:var(--pn2)!important;border-right:1px solid var(--ln)}
+.bar{display:flex;align-items:center;gap:14px;flex-wrap:wrap;padding:6px 0 10px;border-bottom:1px solid var(--ln);margin-bottom:10px}
+.brand{font-weight:800;font-size:20px;letter-spacing:.5px}.brand b{color:var(--ac)}
+.tag{font:600 11px Inter;padding:3px 9px;border-radius:99px;border:1px solid var(--ln);color:var(--mu)}
+.tag.sim{border-color:#7c3aed;color:#c4b5fd}.tag.live{border-color:var(--ok);color:var(--ok)}.tag.alert{border-color:var(--bd);color:#fca5a5;animation:pulse 1.6s infinite}
+@keyframes pulse{50%{opacity:.45}}
+.kp{display:grid;grid-template-columns:repeat(6,minmax(0,1fr));gap:10px;margin-bottom:10px}
+.k{background:var(--pn);border:1px solid var(--ln);border-radius:12px;padding:10px 12px;position:relative;overflow:hidden}
+.k:before{content:"";position:absolute;left:0;top:0;bottom:0;width:3px;background:var(--c,var(--ac))}
+.k .l{font-size:11.5px;color:var(--mu);font-weight:500}.k .v{font-size:24px;font-weight:800;line-height:1.2;white-space:nowrap}.k .s{font-size:11.5px;color:var(--mu)}
+.chain{display:grid;grid-template-columns:1fr 46px 1fr 46px 1fr 46px 1fr 46px 1fr;align-items:stretch;background:var(--pn2);border:1px solid var(--ln);border-radius:14px;padding:10px;margin-bottom:10px}
+.nd{background:var(--pn);border:1px solid var(--ln);border-top:3px solid var(--c,var(--ok));border-radius:10px;padding:8px 10px}
+.nd .t{font:700 11px Inter;letter-spacing:.8px;color:var(--mu)}.nd .v{font-size:17px;font-weight:700}.nd .s{font-size:11.5px;color:var(--mu);line-height:1.35}
+.cx{position:relative;align-self:center;height:4px;background:var(--ln);border-radius:4px;overflow:hidden;margin:0 4px}
+.cx i{position:absolute;top:0;width:12px;height:4px;border-radius:4px;background:var(--c,var(--ac));animation:mv var(--d,2s) linear infinite}
+.cx i:nth-child(2){animation-delay:calc(var(--d,2s)/-3)}.cx i:nth-child(3){animation-delay:calc(var(--d,2s)/-1.5)}
+@keyframes mv{from{left:-12px}to{left:100%}}
+@media (prefers-reduced-motion:reduce){.cx i,.tag.alert{animation:none}}
+.pn{background:var(--pn);border:1px solid var(--ln);border-radius:14px;padding:14px 16px;margin-bottom:10px}
+.pn h4{margin:0 0 8px;font-size:13px;letter-spacing:.8px;color:var(--mu);font-weight:700}
+.dc{border-left:4px solid var(--c,var(--ac))}
+.dc .ttl{font-size:21px;font-weight:800;line-height:1.25;margin:2px 0 8px}
+.g4{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:8px;margin:8px 0}
+.g4 div{background:var(--pn2);border:1px solid var(--ln);border-radius:9px;padding:7px 9px}.g4 small{color:var(--mu);font-size:11px;display:block}.g4 b{font-size:15px}
+.act{margin:6px 0 0;padding-left:18px}.act li{margin:2px 0;font-size:14px}
+.why{font-size:13px;color:var(--mu);margin-top:6px}
+.tb{width:100%;border-collapse:collapse;font-size:13px;border:0!important}.tb tr,.tb td,.tb th{border-left:0!important;border-right:0!important;border-top:0!important}.tb th{color:var(--mu);font-weight:600;text-align:left;padding:5px 6px;border-bottom:1px solid var(--ln)}
+.tb td{padding:6px;border-bottom:1px solid var(--ln)}.tb td.n{text-align:right;font-variant-numeric:tabular-nums;white-space:nowrap}.tb tr.best td{background:rgba(56,189,248,.08)}
+.chip{font:700 11px Inter;padding:2px 8px;border-radius:99px;white-space:nowrap}
+.r-Bajo{background:rgba(34,197,94,.15);color:#86efac}.r-Medio{background:rgba(245,158,11,.15);color:#fcd34d}.r-Alto{background:rgba(239,68,68,.15);color:#fca5a5}
+.inv{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:12px}
+.tank{display:grid;grid-template-columns:54px 1fr;gap:10px;align-items:end}
+.tk{height:150px;border:2px solid var(--ln);border-radius:8px 8px 10px 10px;position:relative;overflow:hidden;background:var(--pn2)}
+.tk .f{position:absolute;left:0;right:0;bottom:0;background:linear-gradient(180deg,var(--c),color-mix(in srgb,var(--c) 55%,#000));transition:height .6s}
+.tk .cm{position:absolute;left:0;right:0;border-top:2px dashed #e6edf7;opacity:.7}
+.iv .h{font-weight:800;font-size:15px}.iv .r{display:flex;justify-content:space-between;font-size:12.5px;color:var(--mu);border-bottom:1px dashed var(--ln);padding:2px 0}.iv .r b{color:var(--tx)}
+.demo{background:linear-gradient(90deg,rgba(124,58,237,.25),rgba(56,189,248,.12));border:1px solid #7c3aed;border-radius:12px;padding:10px 14px;margin-bottom:10px}
+.demo .st{font:700 11px Inter;letter-spacing:.8px;color:#c4b5fd}.demo .tx{font-size:16px;font-weight:700}
+.disp{background:#020617;border:1px solid var(--ok);border-radius:10px;padding:10px 12px;font:500 13px 'JetBrains Mono',monospace;white-space:pre-wrap;color:#bbf7d0}
+.stButton>button{background:var(--pn2);border:1px solid var(--ln);color:var(--tx);border-radius:10px;font-weight:600;min-height:40px}
+.stButton>button:hover{border-color:var(--ac);color:var(--ac)}
+.stButton>button[kind=primary]{background:var(--ac);border-color:var(--ac);color:#04111f}
+[data-testid=stButtonGroup] button,button[data-variant],button[kind^=pills],button[kind^=segmented],[data-testid^=stBaseButton-pills],[data-testid^=stBaseButton-segmented]{background:#111827!important;border:1px solid #1f2a3d!important;color:#e6edf7!important}
+[data-testid=stButtonGroup] button p,button[kind^=pills] p,button[kind^=segmented] p{color:inherit!important}
+button[data-variant=pills][data-selected=true],button[data-variant=pills][aria-pressed=true],button[kind=pillsActive]{background:rgba(239,68,68,.2)!important;border-color:#ef4444!important;color:#fecaca!important}
+button[data-variant=segmented_control][data-selected=true],button[data-variant=segmented_control][aria-pressed=true],button[data-selected=true]:not([data-variant=pills]),button[kind=segmented_controlActive]{background:rgba(56,189,248,.2)!important;border-color:#38bdf8!important;color:#bae6fd!important}
+[data-testid=stExpander]{background:var(--pn);border:1px solid var(--ln)!important;border-radius:12px}
+[data-testid=stChatMessage]{background:var(--pn2)}
+@media(max-width:1100px){.kp{grid-template-columns:repeat(3,minmax(0,1fr))}.chain{grid-template-columns:1fr;gap:6px}.cx{height:14px;width:4px;justify-self:center}.cx i{display:none}.g4{grid-template-columns:repeat(2,minmax(0,1fr))}}
+</style>""", unsafe_allow_html=True)
 
-# ----------------------------------------------------------------- datos
-@st.cache_data
-def cargar(prog_file=None, cam_file=None, stock_file=None):
-    prog = pd.read_csv(prog_file or DATA / "l07_programa_etapas.csv", parse_dates=["inicio_programado"])
-    cam = pd.read_csv(cam_file or DATA / "l07_camiones.csv", parse_dates=["eta_original"])
-    stock = pd.read_csv(stock_file or DATA / "l07_stock_inicial.csv")
-    prog["inicio_h"] = (prog["inicio_programado"] - T0).dt.total_seconds() / 3600
-    cam["eta_h"] = (cam["eta_original"] - T0).dt.total_seconds() / 3600
-    return prog, cam, dict(zip(stock["tipo_arena"], stock["stock_t"]))
+esc = html.escape
+RC = {"Bajo": "var(--ok)", "Medio": "var(--wa)", "Alto": "var(--bd)"}
 
-
-def hora(h):
-    return (T0 + pd.Timedelta(hours=h)).strftime("%d/%m %H:%M")
-
-
-def viaje_h(dist_km, clima):
-    return dist_km / VEL_KMH * CLIMA[clima][0]
-
-
-# ----------------------------------------------------------------- simulación
-def simular(prog, cam, stock0, p, extra=()):
-    """p: ahora, dist, clima, demora, descarga_h (camiones/h que vuelcan en el pile), pala_th (t/h).
-    Los cambios de distancia, clima y demora afectan a los camiones que todavía no llegaron a la hora de decisión."""
-    dv = viaje_h(p["dist"], p["clima"]) - viaje_h(DIST_BASE_KM, "Bueno")
-    llegadas = []
-    for r in cam.itertuples():
-        llega = r.eta_h
-        if llega > p["ahora"]:
-            llega += dv + (p["demora"] if r.demora_h > 0 else 0)
-        llegadas.append({"tipo": r.tipo_arena, "t": r.toneladas, "llega": llega})
-    llegadas += list(extra)
-    llegadas.sort(key=lambda x: x["llega"])
-    libre = 0.0
-    for c in llegadas:  # cola de vuelco en el pile
-        c["disp"] = max(c["llega"], libre) + 1 / p["descarga_h"]
-        libre = c["disp"]
-    pala = p["pala_th"] * CLIMA[p["clima"]][1]
-    stock, i, reloj, corr = dict(stock0), 0, 0.0, 0.0
-    serie, etapas = [(0.0, dict(stock))], []
-
-    def absorber(t):
-        nonlocal i
-        while i < len(llegadas) and llegadas[i]["disp"] <= t:
-            stock[llegadas[i]["tipo"]] += llegadas[i]["t"]
-            serie.append((llegadas[i]["disp"], dict(stock)))
-            i += 1
-
-    for e in prog.itertuples():
-        inicio = max(e.inicio_h + corr, reloj)
-        absorber(inicio)
-        margen = {k: stock[k] - getattr(e, col) for k, col in TIPOS.items()}
-        while any(stock[k] < getattr(e, col) for k, col in TIPOS.items()) and i < len(llegadas):
-            inicio = max(inicio, llegadas[i]["disp"])
-            absorber(inicio)
-        espera = inicio - (e.inicio_h + corr)
-        total_t = e.malla100_t + e.malla4070_t
-        bombeo = max(e.bombeo_h, total_t / pala)          # la pala + cinta limita el ritmo
-        npt_alim = bombeo - e.bombeo_h
-        corr += espera + npt_alim
-        for k, col in TIPOS.items():
-            stock[k] -= getattr(e, col)
-        serie.append((inicio, dict(stock)))
-        reloj = inicio + bombeo
-        etapas.append({"etapa": e.etapa, "prog_h": e.inicio_h, "real_h": inicio, "espera_h": espera,
-                       "npt_alim_h": npt_alim, "margen_100": margen["malla100"], "margen_4070": margen["malla4070"],
-                       "ritmo_th": total_t / e.bombeo_h})
-    df = pd.DataFrame(etapas)
-    return df, serie, float(df.espera_h.sum() + df.npt_alim_h.sum())
-
-
-def primera_npt(df, ahora=0.0):
-    f = df[(df.real_h >= ahora) & ((df.espera_h > 0.01) | (df.npt_alim_h > 0.01))]
-    return None if f.empty else f.iloc[0]
+# ------------------------------------------------------------------ modo DEMO
+DEMO = [
+    ("Operación normal", "Pad de 3 pozos en zipper. Acopio y cadena logística en verde.", [], "Original", False),
+    ("Llega una contingencia", "Despacho 08:30: «Convoy de 40/70 retenido 6 h en control de ruta 7. Llueve en Añelo.»",
+     ["Demora de convoy", "Lluvia y barro"], "Original", False),
+    ("Detección automática del riesgo", "El motor proyecta faltante de 40/70 y NPT. El centro de decisiones marca la etapa comprometida y el tiempo para actuar.",
+     ["Demora de convoy", "Lluvia y barro"], "Original", False),
+    ("Comparación inteligente de alternativas", "Se simulan 5+ estrategias y se comparan por NPT, costo, riesgo y restricciones.",
+     ["Demora de convoy", "Lluvia y barro"], "Comparar", False),
+    ("Aplicación de la mejor recomendación", "El programa se recupera: compará el timeline original contra el optimizado.",
+     ["Demora de convoy", "Lluvia y barro"], "Optimizado", False),
+    ("Resultado", "Plan aprobado e instrucción de despacho generada. NPT y costo evitados.",
+     ["Demora de convoy", "Lluvia y barro"], "Optimizado", True),
+]
 
 
-def recomendar(prog, cam, stock0, p, carga_h):
-    """Primera etapa con espera por arena: pedir camiones (+1 de margen); repetir hasta limpiar el programa."""
-    lead = carga_h + viaje_h(p["dist"], p["clima"])
-    base = simular(prog, cam, stock0, p)
-    extra, acciones, cur, vistas = [], [], base, set()
-    for _ in range(8):
-        df = cur[0]
-        f = df[(df.real_h >= p["ahora"]) & (df.espera_h > 0.01) & ~df.etapa.isin(vistas)]
-        if f.empty:
-            break
-        e = f.iloc[0]
-        vistas.add(e.etapa)
-        k = "malla100" if e.margen_100 < e.margen_4070 else "malla4070"
-        falta = max(CAMION_T, -min(e.margen_100, e.margen_4070))
-        n = math.ceil(falta / CAMION_T) + 1
-        llegar = e.prog_h - 0.5
-        pedir = llegar - lead
-        t0 = max(p["ahora"] + lead, llegar - 2.5)
-        extra += [{"tipo": k, "t": CAMION_T, "llega": t0 + j * 0.3} for j in range(n)]
-        acciones.append({"etapa": e.etapa, "tipo": NOMBRE[k], "falta_t": round(falta), "camiones": n,
-                         "a_tiempo": p["ahora"] <= pedir, "pedir_antes": hora(pedir),
-                         "llegan": hora(t0), "en_locacion_antes": hora(llegar)})
-        prueba = simular(prog, cam, stock0, p, extra)
-        if prueba[2] > cur[2] + 0.01:          # si el pedido no mejora (llega tarde y congestiona), se descarta
-            extra = extra[:-n]
-            acciones[-1]["sin_efecto"] = True
-        else:
-            cur = prueba
-    acciones = [a for a in acciones if not a.get("sin_efecto")] or acciones[:1]
-    return base, cur, acciones, lead
+def ir_demo(i):
+    ss.demo = i
+    _, _, c, v, a = DEMO[i]
+    ss.cont, ss.view, ss.approved = list(c), v, a
 
 
-@st.cache_data
-def sensibilidad(_prog, _cam, stock0, p_items, clave):
-    """NPT sin acción al variar la distancia, para cada clima."""
-    p = dict(p_items)
-    filas = []
-    for clima in CLIMA:
-        for d in range(50, 310, 10):
-            df, _, npt = simular(_prog, _cam, stock0, {**p, "dist": d, "clima": clima})
-            e = primera_npt(df, p["ahora"])
-            filas.append({"clima": clima, "dist": d, "npt": npt, "etapa": None if e is None else e.etapa})
-    return pd.DataFrame(filas)
+# ------------------------------------------------------------------ barra lateral: parámetros
+with st.sidebar:
+    st.markdown("### Parámetros base")
+    ahora = st.slider("Hora de decisión (h desde las 06:00 del día 1)", 0.0, 12.0, 2.5, 0.5)
+    dist = st.slider("Distancia planta → locación (km)", 50, 250, E.DIST_BASE_KM, 10)
+    carga = st.select_slider("Carga en planta (h)", [0.5, 1.0, 1.5, 2.0], 1.5)
+    descarga = st.select_slider("Vuelcos en el pile (camiones/h)", [4, 6, 8, 10], 8)
+    pala_th = st.select_slider("Capacidad pala + cinta (t/h)", [150, 180, 220, 260], 220)
+    st.markdown("### Datos")
+    up = [st.file_uploader(n, type="csv") for n in ("Programa de etapas", "Camiones", "Stock inicial")]
+    st.caption("Sin archivos: datos SIMULADOS del kit. Costos ficticios: set parado USD 18.000/h.")
 
 
-# ----------------------------------------------------------------- IA
-def cliente_ia():
+@st.cache_data(show_spinner=False)
+def datos(*files):
+    return E.cargar(*files)
+
+
+prog, cam, stock0 = datos(*up)
+
+
+def params(activas):
+    return E.parametros(activas, ahora=ahora, dist=dist, descarga_h=descarga, pala_th=pala_th, carga_h=carga)
+
+
+# ------------------------------------------------------------------ encabezado + contingencias
+c_top = st.columns([3.2, 1.3])
+with c_top[1]:
+    b1, b2, b3 = st.columns(3)
+    if ss.demo is None:
+        if b1.button("▶ Modo DEMO", type="primary", width="stretch"):
+            ir_demo(0)
+            st.rerun()
+    else:
+        if b1.button("◀", width="stretch", disabled=ss.demo == 0):
+            ir_demo(ss.demo - 1)
+            st.rerun()
+        if b2.button("Siguiente ▶", type="primary", width="stretch", disabled=ss.demo == len(DEMO) - 1):
+            ir_demo(ss.demo + 1)
+            st.rerun()
+        if b3.button("Salir", width="stretch"):
+            ss.demo = None
+            st.rerun()
+
+p = params(ss.cont)
+base, alts = E.comparar(prog, cam, stock0, p)
+best = alts[0]
+hay_npt = base["npt"] > 0.05
+e0 = E.primera_npt(base, p["ahora"])
+inv = E.inventario(base, prog, p)
+
+with c_top[0]:
+    estado = (f'<span class="tag alert">CONTINGENCIA · {len(ss.cont)} activa(s)</span>' if hay_npt else
+              f'<span class="tag live">OPERACIÓN NORMAL</span>')
+    st.markdown(f'<div class="bar"><span class="brand">SAND<b>OPS</b> · L07</span>'
+                f'<span class="tag">Pad VM-Norte · zipper A-B-C · 24 etapas</span>{estado}'
+                f'<span class="tag">Decisión {E.hora(p["ahora"])}</span><span class="tag sim">DATOS SIMULADOS</span></div>',
+                unsafe_allow_html=True)
+
+if ss.demo is not None:
+    t, d, *_ = DEMO[ss.demo]
+    st.markdown(f'<div class="demo"><div class="st">DEMO · PASO {ss.demo + 1}/{len(DEMO)} · {esc(t.upper())}</div>'
+                f'<div class="tx">{esc(d)}</div></div>', unsafe_allow_html=True)
+
+st.pills("Simulador de contingencias", list(E.CONTINGENCIAS), selection_mode="multi", key="cont",
+         help="Cada evento actualiza indicadores, cronograma y recomendaciones.")
+
+# ------------------------------------------------------------------ KPIs
+aut = min(v["autonomia_h"] for v in inv.values())
+riesgo_op = "Alto" if base["npt"] > 2 else "Medio" if hay_npt or aut < 4 else "Bajo"
+evit = best["npt_evitado"] if hay_npt else 0.0
+ahorro = best["ahorro"] if hay_npt else 0.0
+kp = [
+    ("Autonomía operativa", f"{aut:.1f} h", "pile + en tránsito, sin nuevos despachos", "var(--ok)" if aut > 6 else "var(--wa)" if aut > 3 else "var(--bd)"),
+    ("Próxima etapa comprometida", e0.etapa if e0 is not None else "—", f"inicio prog. {E.hhmm(e0.prog_h)}" if e0 is not None else "programa cubierto", "var(--bd)" if e0 is not None else "var(--ok)"),
+    ("NPT proyectado", f"{base['npt']:.1f} h", "si no se actúa", "var(--bd)" if base["npt"] > 1 else "var(--wa)" if hay_npt else "var(--ok)"),
+    ("NPT evitable", f"{evit:.1f} h", esc(best["nombre"]) if hay_npt else "sin contingencias", "var(--ac)"),
+    ("Ahorro estimado", E.usd(ahorro), "neto del costo logístico · simulado", "var(--ac)"),
+    ("Riesgo operativo", riesgo_op, "escenario sin acción", RC[riesgo_op]),
+]
+st.markdown('<div class="kp">' + "".join(
+    f'<div class="k" style="--c:{c}"><div class="l">{l}</div><div class="v">{v}</div><div class="s">{s}</div></div>'
+    for l, v, s, c in kp) + "</div>", unsafe_allow_html=True)
+
+# ------------------------------------------------------------------ cadena logística
+vista_sim = best["sim"] if ss.view == "Optimizado" else base
+via = E.viaje_h(p["dist"], p["clima"])
+transito = [c for c in vista_sim["arr"] if p["ahora"] < c["llega"] <= p["ahora"] + via]
+demorados = sum(1 for c in vista_sim["arr"] if c["demorado"] and c["llega"] > p["ahora"])
+pile_now = E.stock_en(vista_sim, p["ahora"])
+pala_ef = p["pala_th"] * E.CLIMA[p["clima"]][1]
+prox = vista_sim["etapas"][vista_sim["etapas"].real_h >= p["ahora"]]
+_bh = dict(zip(prog.etapa, prog.bombeo_h))
+ritmo = float(max(((r.need_100 + r.need_4070) / _bh[r.etapa] for r in prox.itertuples()), default=0))
+etapa_act = prox.iloc[0] if len(prox) else None
+estado_pala = "var(--bd)" if pala_ef < ritmo else "var(--wa)" if pala_ef < ritmo * 1.25 else "var(--ok)"
+estado_tr = "var(--bd)" if "Corte de ruta" in ss.cont or demorados else "var(--wa)" if p["clima"] != "Bueno" else "var(--ok)"
+estado_pile = "var(--bd)" if aut < 3 else "var(--wa)" if aut < 6 else "var(--ok)"
+estado_fr = "var(--bd)" if (vista_sim["npt"] > 0.05) else "var(--ok)"
+dur = 1.6 * E.CLIMA[p["clima"]][0] * (2 if demorados else 1)
+
+
+def nodo(t, v, s, c):
+    return f'<div class="nd" style="--c:{c}"><div class="t">{t}</div><div class="v">{v}</div><div class="s">{s}</div></div>'
+
+
+def conector(c, d):
+    return f'<div class="cx" style="--c:{c};--d:{d:.1f}s"><i></i><i></i><i></i></div>'
+
+
+st.markdown('<div class="chain">' +
+            nodo("PLANTA DE ARENA", f"{p['dist']} km", f"carga {p['carga_h']:.1f} h · lead {E.lead_h(p):.1f} h", "var(--ok)") +
+            conector(estado_tr, dur) +
+            nodo("CAMIONES EN TRÁNSITO", f"{len(transito)} en ruta", f"viaje {via:.1f} h · {esc(p['clima'].lower())}" + (f" · <b style='color:#fca5a5'>{demorados} demorados</b>" if demorados else ""), estado_tr) +
+            conector(estado_tr, dur) +
+            nodo("SAND PILE", f"{pile_now['malla100'] + pile_now['malla4070']:.0f} t", f"100 Mesh {pile_now['malla100']:.0f} t · 40/70 {pile_now['malla4070']:.0f} t · vuelco {p['descarga_h']}/h", estado_pile) +
+            conector(estado_pala, 1.4) +
+            nodo("PALA Y CINTA", f"{pala_ef:.0f} t/h", f"ritmo máx. requerido {ritmo:.0f} t/h" + (" · <b style='color:#fca5a5'>falla</b>" if "Falla de pala" in ss.cont else ""), estado_pala) +
+            conector(estado_fr, 1.2) +
+            nodo("FRACTURA", etapa_act.etapa if etapa_act is not None else "—", f"inicio {E.hhmm(etapa_act.real_h)} · NPT {vista_sim['npt']:.1f} h" if etapa_act is not None else "", estado_fr) +
+            "</div>", unsafe_allow_html=True)
+
+# ------------------------------------------------------------------ centro de decisiones + inventario
+cl, cr = st.columns([1.55, 1])
+with cl:
+    if hay_npt and e0 is not None:
+        causa = ", ".join(E.CONTINGENCIAS[c] for c in ss.cont) or "faltante proyectado"
+        accion = best["acciones"][0] if best["acciones"] else "—"
+        limite = e0.prog_h - 0.5 - E.lead_h(p)
+        t_act = limite - p["ahora"]
+        t_txt = f"{t_act:.1f} h (hasta {E.hhmm(limite)})" if t_act > 0 else "vencido: actuar YA"
+        st.markdown(
+            f'<div class="pn dc" style="--c:var(--bd)"><h4>CENTRO DE DECISIONES · IA</h4>'
+            f'<div class="ttl">Contingencia: faltante en {esc(e0.etapa)} → {base["npt"]:.1f} h de NPT si no se actúa</div>'
+            f'<div class="g4"><div><small>Causa</small><b style="font-size:12.5px">{esc(causa)}</b></div>'
+            f'<div><small>Etapa afectada</small><b>{esc(e0.etapa)} · {E.hhmm(e0.prog_h)}</b></div>'
+            f'<div><small>Tiempo para actuar</small><b>{t_txt}</b></div>'
+            f'<div><small>Impacto evitado</small><b>{best["npt_evitado"]:.1f} h · {E.usd(best["ahorro"])}</b></div></div>'
+            f'<div style="font-size:12px;color:var(--mu)">ACCIÓN RECOMENDADA · {esc(best["nombre"].upper())} · riesgo '
+            f'<span class="chip r-{best["riesgo"]}">{best["riesgo"]}</span></div>'
+            f'<ul class="act">' + "".join(f"<li>{esc(a)}</li>" for a in best["acciones"][:5]) + "</ul>"
+            f'<div class="why">Por qué: {esc(E.explicar(best, alts, base))}</div></div>', unsafe_allow_html=True)
+        bc1, bc2, bc3 = st.columns([1, 1, 1.1])
+        if bc1.button("⚡ Simular recomendación", type="primary", width="stretch"):
+            ss.view = "Optimizado"
+            st.rerun()
+        if bc2.button("✔ Aprobar plan de acción", width="stretch"):
+            ss.approved, ss.view = True, "Optimizado"
+            st.rerun()
+        bc3.segmented_control("Timeline", ["Original", "Optimizado", "Comparar"], key="view", label_visibility="collapsed")
+        if ss.approved:
+            lineas = "\n".join(f"  {i + 1}. {a}" for i, a in enumerate(best["acciones"]))
+            st.markdown(f'<div class="disp">INSTRUCCIÓN DE DESPACHO (SIMULADA) · {E.hora(p["ahora"])}\n'
+                        f'Para: Despacho planta de arena · Supervisor de logística · Company man\n'
+                        f'Plan: {esc(best["nombre"])}\n{esc(lineas)}\n'
+                        f'Objetivo: sostener programa desde {esc(e0.etapa)} · NPT evitado {best["npt_evitado"]:.1f} h\n'
+                        f'Confirmar recepción y ETA por este canal.</div>', unsafe_allow_html=True)
+    else:
+        st.markdown('<div class="pn dc" style="--c:var(--ok)"><h4>CENTRO DE DECISIONES · IA</h4>'
+                    '<div class="ttl">Sin contingencias: el acopio y los camiones programados cubren las 24 etapas.</div>'
+                    '<div class="why">Activá un evento en el simulador o corré el modo DEMO para ver cómo responde la plataforma.</div></div>',
+                    unsafe_allow_html=True)
+
+    if hay_npt:
+        filas = "".join(
+            f'<tr class="{"best" if i == 0 else ""}"><td>{"★ " if i == 0 else ""}{esc(a["nombre"])}</td>'
+            f'<td class="n">{a["npt"]:.1f} h</td><td class="n">{E.usd(a["costo"])}</td>'
+            f'<td><span class="chip r-{a["riesgo"]}">{a["riesgo"]}</span></td><td class="n">{E.usd(a["ahorro"])}</td>'
+            f'<td style="font-size:11.5px;color:var(--mu)">{esc("; ".join(a["restricciones"]) or "—")}</td></tr>'
+            for i, a in enumerate(alts))
+        st.markdown(f'<div class="pn"><h4>ALTERNATIVAS EVALUADAS · SIN ACCIÓN {base["npt"]:.1f} h DE NPT</h4>'
+                    f'<table class="tb"><tr><th>Estrategia</th><th>NPT proy.</th><th>Costo</th><th>Riesgo</th>'
+                    f'<th>Ahorro neto</th><th>Restricciones</th></tr>{filas}</table></div>', unsafe_allow_html=True)
+
+with cr:
+    tanks = ""
+    cap = 700
+    for k, col in (("malla100", "var(--sa)"), ("malla4070", "var(--cu)")):
+        v = inv[k]
+        sem = "var(--ok)" if v["autonomia_h"] > 6 else "var(--wa)" if v["autonomia_h"] > 3 else "var(--bd)"
+        h = max(2, min(100, v["disponible"] / cap * 100))
+        cm = max(0, min(100, v["comprometido"] / cap * 100))
+        tanks += (f'<div class="tank"><div class="tk" style="--c:{col}"><div class="f" style="height:{h:.0f}%"></div>'
+                  f'<div class="cm" style="bottom:{cm:.0f}%" title="comprometido 12 h"></div></div>'
+                  f'<div class="iv"><div class="h">{E.NOMBRE[k]} <span class="chip" style="background:color-mix(in srgb,{sem} 20%,transparent);color:{sem}">'
+                  f'{v["autonomia_h"]:.1f} h</span></div>'
+                  f'<div class="r">Disponible<b>{v["disponible"]:.0f} t</b></div>'
+                  f'<div class="r">Comprometido 12 h<b>{v["comprometido"]:.0f} t</b></div>'
+                  f'<div class="r">En tránsito<b>{v["transito"]:.0f} t</b></div>'
+                  f'<div class="r">Agotamiento<b>{E.hhmm(v["agota"])}</b></div></div></div>')
+    st.markdown(f'<div class="pn"><h4>INVENTARIO EN SAND PILE · {E.hhmm(p["ahora"])}</h4><div class="inv">{tanks}</div>'
+                f'<div style="font-size:11px;color:var(--mu);margin-top:6px">Línea punteada: toneladas comprometidas en las próximas 12 h. '
+                f'Autonomía = pile + en tránsito, sin nuevos despachos.</div></div>', unsafe_allow_html=True)
+
+# ------------------------------------------------------------------ timeline
+H0, H1 = 0, min(48, float(base["etapas"].fin_h.max()) + 1)
+filas_y = {"A": 3, "B": 2, "C": 1}
+
+
+def barras(sim, fig, nombre, off, alpha, gris=False):
+    df = sim["etapas"]
+    for pozo, y in filas_y.items():
+        d = df[df.pozo == pozo]
+        col = "#64748b" if gris else {"A": "#38bdf8", "B": "#a78bfa", "C": "#34d399"}[pozo]
+        fig.add_trace(go.Bar(base=d.real_h, x=d.fin_h - d.real_h, y=[y + off] * len(d), orientation="h", width=0.32,
+                             marker=dict(color=col, opacity=alpha, line=dict(width=0)), name=f"{nombre} · Pozo {pozo}",
+                             customdata=d.etapa, text=d.etapa, textposition="inside", insidetextanchor="middle",
+                             textfont=dict(size=10, color="#04111f"),
+                             hovertemplate="%{customdata} · " + nombre + "<extra></extra>", showlegend=False))
+        w = d[d.espera_h > 0.01]
+        if len(w):
+            fig.add_trace(go.Bar(base=w.real_h - w.espera_h, x=w.espera_h, y=[y + off] * len(w), orientation="h", width=0.32,
+                                 marker=dict(color="#ef4444", opacity=0.9 if not gris else 0.45, pattern=dict(shape="/")),
+                                 customdata=w.etapa, hovertemplate="NPT %{x:.1f} h antes de %{customdata}<extra></extra>",
+                                 showlegend=False))
+
+
+fig = go.Figure()
+modo = ss.view or "Original"
+if modo == "Comparar":
+    barras(base, fig, "Original", 0.2, 0.55, gris=True)
+    barras(best["sim"], fig, "Optimizado", -0.2, 0.95)
+else:
+    barras(best["sim"] if modo == "Optimizado" else base, fig, modo, 0, 0.95)
+arr_sim = best["sim"] if modo != "Original" else base
+for k, col, sym in (("malla100", "#eab308", "circle"), ("malla4070", "#f97316", "circle")):
+    a = [c for c in arr_sim["arr"] if c["tipo"] == k and H0 <= c["llega"] <= H1]
+    fig.add_trace(go.Scatter(x=[c["llega"] for c in a], y=[0.15 if k == "malla100" else -0.15] * len(a), mode="markers",
+                             marker=dict(size=[11 if c["origen"] != "programado" else 6 for c in a], color=col,
+                                         symbol=["star" if c["origen"] != "programado" else "x" if c["demorado"] else sym for c in a],
+                                         line=dict(width=0)),
+                             customdata=[f'{c["id"]} · {c["origen"]}{" · demorado" if c["demorado"] else ""}' for c in a],
+                             hovertemplate="%{customdata}<br>llega %{x:.1f} h<extra>" + E.NOMBRE[k] + "</extra>", showlegend=False))
+    fig.add_trace(go.Scatter(x=[c["ini_desc"] for c in a], y=[-0.45] * len(a), mode="markers",
+                             marker=dict(size=4, color=col, symbol="line-ns", line=dict(width=1, color=col)),
+                             hoverinfo="skip", showlegend=False))
+fig.add_vline(x=p["ahora"], line=dict(color="#e6edf7", dash="dot", width=1))
+ticks = list(range(0, int(H1) + 1, 3))
+fig.update_layout(height=290, margin=dict(l=10, r=10, t=8, b=8), barmode="overlay", bargap=0,
+                  paper_bgcolor="rgba(0,0,0,0)", plot_bgcolor="#0f172a", font=dict(color="#cbd5e1", family="Inter"),
+                  xaxis=dict(range=[H0, H1], tickvals=ticks, ticktext=[E.hhmm(t) for t in ticks], gridcolor="#1f2a3d", zeroline=False),
+                  yaxis=dict(tickvals=[3, 2, 1, 0, -0.45], ticktext=["Pozo A", "Pozo B", "Pozo C", "Camiones", "Vuelcos"],
+                             gridcolor="#1f2a3d", range=[-0.75, 3.55], zeroline=False))
+st.markdown(f'<div style="margin:4px 0 -6px"><h4 style="font-size:13px;letter-spacing:.8px;color:#8b9bb4;margin:0">TIMELINE OPERATIVO · {esc(modo.upper())} · '
+            f'etapas por pozo, llegadas (★ extra/reasignado, ✕ demorado), vuelcos y NPT (rojo)</h4>', unsafe_allow_html=True)
+st.plotly_chart(fig, width="stretch", config={"displayModeBar": False})
+
+# ------------------------------------------------------------------ agente IA
+estado_dict = {"contingencias": ss.cont, "npt_sin_accion_h": round(base["npt"], 1),
+               "proxima_etapa_comprometida": None if e0 is None else e0.etapa,
+               "inventario": {E.NOMBRE[k]: {kk: round(vv, 1) for kk, vv in v.items()} for k, v in inv.items()},
+               "recomendada": A.resumen_alts(alts, 1)[0], "hora_decision": E.hora(p["ahora"])}
+
+
+def cliente():
     try:
         import anthropic
         return anthropic.Anthropic(api_key=st.secrets["ANTHROPIC_API_KEY"])
@@ -161,161 +362,40 @@ def cliente_ia():
         return None
 
 
-def interpretar_mensaje(texto, ia):
-    """Mensaje libre de despacho -> {tipo, demora_h, hora, distancia_km, clima}. LLM si hay clave; si no, regex."""
-    if ia:
-        try:
-            r = ia.messages.create(
-                model="claude-sonnet-5-5", max_tokens=250,
-                system="Extraés datos de mensajes de despacho de arena para fractura en Vaca Muerta. "
-                       "Respondé solo JSON, sin texto extra: {\"tipo\": \"malla100\"|\"malla4070\"|null, "
-                       "\"demora_h\": número|null, \"hora\": \"HH:MM\"|null, \"distancia_km\": número|null, "
-                       f"\"clima\": uno de {list(CLIMA)} o null}}",
-                messages=[{"role": "user", "content": texto}])
-            txt = r.content[0].text.strip().strip("`").removeprefix("json").strip()
-            return json.loads(txt), "LLM"
-        except Exception as ex:
-            st.warning(f"La IA no respondió ({type(ex).__name__}); uso el intérprete simple.")
-    t = texto.lower()
-    h = re.search(r"(\d+(?:[.,]\d+)?)\s*(?:h\b|hs\b|horas?)", t)
-    km = re.search(r"(\d+)\s*km", t)
-    c = re.search(r"\b(\d{1,2}:\d{2})\b", t)
-    tipo = "malla4070" if re.search(r"40\s*/\s*70", t) else "malla100" if re.search(r"\b100\b", t) else None
-    clima = ("Nieve o ruta con corte parcial" if re.search(r"nieve|corte", t) else
-             "Lluvia / barro en caminos internos" if re.search(r"lluvia|llueve|barro", t) else
-             "Viento / polvo (visibilidad reducida)" if re.search(r"viento|polvo", t) else None)
-    return {"tipo": tipo, "demora_h": float(h.group(1).replace(",", ".")) if h else None,
-            "hora": c.group(1) if c else None, "distancia_km": int(km.group(1)) if km else None,
-            "clima": clima}, "regex"
-
-
-def preguntar(pregunta, contexto, ia):
-    if not ia:
-        return "Configurá ANTHROPIC_API_KEY en los secrets para activar el asistente."
-    r = ia.messages.create(
-        model="claude-sonnet-5-5", max_tokens=400,
-        system="Sos asistente de un supervisor de fractura en Vaca Muerta. La arena llega en camiones a un "
-               "acopio a granel (sand pile) y se carga con pala mecánica a una cinta que alimenta los equipos. "
-               "Respondé corto, en español rioplatense, solo con los datos del contexto. Si falta un dato, decilo.",
-        messages=[{"role": "user", "content": f"Contexto:\n{contexto}\n\nPregunta: {pregunta}"}])
-    return r.content[0].text
-
-
-# ----------------------------------------------------------------- interfaz
-ia = cliente_ia()
-ss = st.session_state
-for k, v in {"demora": 0.0, "ahora": 2.5, "dist": DIST_BASE_KM, "clima": "Bueno"}.items():
-    ss.setdefault(k, v)
-
-with st.sidebar:
-    st.header("Datos")
-    up = [st.file_uploader(n, type="csv") for n in ("Programa de etapas", "Camiones", "Stock inicial en pile")]
-    prog, cam, stock0 = cargar(*up)
-    st.caption("Sin archivos se usan los datos ficticios del kit.")
-    st.header("Logística")
-    carga = st.select_slider("Carga en planta para un pedido nuevo (h)", [0.5, 1.0, 1.5, 2.0, 3.0], 1.5)
-    descarga = st.select_slider("Vuelcos en el pile (camiones/h)", [4, 6, 8, 10], 8)
-    pala = st.select_slider("Capacidad pala + cinta (t/h)", [120, 150, 180, 220, 260], 220)
-    st.caption("IA: " + ("conectada" if ia else "sin clave, modo simple"))
-
-st.title("¿Qué arena pedir o adelantar para que no frene el bombeo?")
-st.caption("Planta de arena → camión → acopio a granel en locación → pala mecánica → cinta → equipos.")
-
-c1, c2 = st.columns([1.3, 1])
-with c2:
-    msg = st.text_area("Mensaje de despacho (WhatsApp, mail)",
-                       "Despacho 08:30 — el convoy de 40/70 quedó parado en el control de ruta 7, "
-                       "estiman 6 h de demora. Desvío por ruta alternativa, 160 km. Llueve en Añelo.")
-    if st.button("Interpretar con IA", type="primary"):
-        d, via = interpretar_mensaje(msg, ia)
-        if d.get("demora_h") is not None:
-            ss.demora = float(d["demora_h"])
-        if d.get("distancia_km"):
-            ss.dist = int(min(300, max(50, round(d["distancia_km"] / 10) * 10)))
-        if d.get("clima") in CLIMA:
-            ss.clima = d["clima"]
-        if d.get("hora"):
-            hh, mm = map(int, d["hora"].split(":"))
-            ss.ahora = max(0.0, min(12.0, round((hh + mm / 60 - 6) * 2) / 2))
-        st.success(f"Detectado ({via}): {d}")
-    st.slider("Hora de decisión (h desde las 06:00)", 0.0, 12.0, step=0.5, key="ahora")
-    st.slider("Distancia planta → locación (km)", 50, 300, step=10, key="dist")
-    st.selectbox("Clima en ruta y locación", list(CLIMA), key="clima")
-    st.slider("Demora informada del convoy (h)", 0.0, 12.0, step=0.5, key="demora")
-
-p = {"ahora": ss.ahora, "dist": ss.dist, "clima": ss.clima, "demora": ss.demora,
-     "descarga_h": descarga, "pala_th": pala}
-base, despues, acciones, lead = recomendar(prog, cam, stock0, p, carga)
-with c1:
-    st.subheader(f"Recomendación a las {hora(ss.ahora)}")
-    st.caption(f"Viaje actual: {viaje_h(ss.dist, ss.clima):.1f} h · un pedido nuevo tarda {lead:.1f} h en llegar.")
-    if acciones:
-        for a in acciones:
-            if a["a_tiempo"]:
-                st.markdown(f"**Pedí {a['camiones']} camiones de {a['tipo']} antes de las {a['pedir_antes']}** "
-                            f"para la etapa {a['etapa']} (faltan {a['falta_t']} t).")
+with st.expander("🤖 Agente de inteligencia logística · pegá un mensaje de despacho o hacé una pregunta", expanded=False):
+    ia = cliente()
+    st.caption("Conectado al motor de simulación (no inventa datos)." if ia else "Sin clave de IA: intérprete simple de mensajes.")
+    for m in ss.chat[-8:]:
+        with st.chat_message(m["role"]):
+            st.write(m["content"])
+    q = st.chat_input("Ej.: «Convoy 40/70 parado 6 h, llueve en Añelo» o «¿qué pasa si además falla la pala?»")
+    if q:
+        ss.chat.append({"role": "user", "content": q})
+        ctx = {"prog": prog, "cam": cam, "stock0": stock0, "params": params, "activas": ss.cont, "estado": estado_dict}
+        if ia:
+            try:
+                hist = [{"role": m["role"], "content": m["content"]} for m in ss.chat[-6:]]
+                resp, usadas = A.correr(ia, hist, ctx)
+                if usadas:
+                    resp += f"\n\n_Herramientas usadas: {', '.join(dict.fromkeys(usadas))}_"
+            except Exception as ex:
+                resp = f"No pude consultar la IA ({type(ex).__name__}). Uso el intérprete simple."
+                ia = None
+        if not ia:
+            det = A.interpretar_simple(q)
+            if det:
+                ctx["pendiente"] = det
+                pp = params(det)
+                b2, al2 = E.comparar(prog, cam, stock0, pp)
+                resp = (f"Detecté: {', '.join(det)}. Sin actuar: {b2['npt']:.1f} h de NPT. "
+                        f"Recomiendo «{al2[0]['nombre']}»: evita {al2[0]['npt_evitado']:.1f} h a {E.usd(al2[0]['costo'])} (simulado).")
             else:
-                st.markdown(f"**Pedí YA {a['camiones']} camiones de {a['tipo']}** para la etapa {a['etapa']} "
-                            f"(faltan {a['falta_t']} t): llegan {a['llegan']}, tarde para las {a['en_locacion_antes']}. "
-                            "Avisar al cliente y evaluar reordenar etapas.")
-    else:
-        st.markdown("**El acopio cubre el programa.** No hace falta pedir nada extra.")
-    e0 = primera_npt(base[0], ss.ahora)
-    alim = float(base[0].npt_alim_h.sum())
-    if alim > 0.01:
-        st.warning(f"La pala + cinta no alcanza el ritmo de algunas etapas: {alim:.1f} h de NPT por alimentación. "
-                   "Sumar una pala o subir la capacidad de cinta.")
-    m1, m2, m3, m4 = st.columns(4)
-    m1.metric("NPT sin acción", f"{base[2]:.1f} h")
-    m2.metric("NPT con la recomendación", f"{despues[2]:.1f} h", delta=f"{despues[2] - base[2]:.1f} h", delta_color="inverse")
-    m3.metric("Primera etapa con NPT", "—" if e0 is None else e0.etapa)
-    m4.metric("Camiones extra", sum(a["camiones"] for a in acciones))
+                resp = (f"Estado: NPT proyectado {base['npt']:.1f} h; próxima etapa comprometida "
+                        f"{'ninguna' if e0 is None else e0.etapa}. Activá la IA con ANTHROPIC_API_KEY para consultas libres.")
+        ss.chat.append({"role": "assistant", "content": resp})
+        if ctx.get("pendiente") is not None:
+            ss.pendiente = ctx["pendiente"]
+        st.rerun()
 
-tab1, tab2, tab3 = st.tabs(["Acopio en el tiempo", "¿A qué distancia empiezo a perder?", "Programa de etapas"])
-with tab1:
-    escenario = st.radio("Escenario", ["Sin acción", "Con recomendación"], horizontal=True)
-    etapas, serie, _ = base if escenario == "Sin acción" else despues
-    fig = go.Figure()
-    for k, color in (("malla4070", "#c8743f"), ("malla100", "#a8822e")):
-        fig.add_trace(go.Scatter(x=[T0 + pd.Timedelta(hours=t) for t, _ in serie], y=[s[k] for _, s in serie],
-                                 name=f"{NOMBRE[k]} en pile (t)", line_shape="hv", line_color=color))
-    for e in etapas.itertuples():
-        if e.espera_h > 0.01:
-            fig.add_vrect(x0=T0 + pd.Timedelta(hours=e.real_h - e.espera_h), x1=T0 + pd.Timedelta(hours=e.real_h),
-                          fillcolor="red", opacity=0.15, line_width=0, annotation_text=f"{e.etapa}")
-    fig.add_vline(x=T0 + pd.Timedelta(hours=ss.ahora), line_dash="dash", line_color="gray")
-    fig.update_layout(height=380, yaxis_title="t en el pile", margin=dict(l=10, r=10, t=10, b=10),
-                      legend=dict(orientation="h", y=-0.15))
-    st.plotly_chart(fig, width="stretch")
-with tab2:
-    sens = sensibilidad(prog, cam, stock0, tuple({k: v for k, v in p.items() if k not in ("dist", "clima")}.items()),
-                        (len(prog), len(cam)))
-    fig2 = go.Figure()
-    for clima, color in zip(CLIMA, ("#2f7d4f", "#a8822e", "#c8743f", "#c0362c")):
-        s = sens[sens.clima == clima]
-        fig2.add_trace(go.Scatter(x=s.dist, y=s.npt, name=clima, line_color=color, mode="lines+markers",
-                                  customdata=s.etapa.fillna("—"),
-                                  hovertemplate="%{x} km: %{y:.1f} h de NPT<br>primera etapa: %{customdata}<extra></extra>"))
-    fig2.add_vline(x=ss.dist, line_dash="dash", line_color="gray", annotation_text="hoy")
-    fig2.update_layout(height=380, xaxis_title="Distancia planta → locación (km)", yaxis_title="NPT sin acción (h)",
-                       margin=dict(l=10, r=10, t=10, b=10), legend=dict(orientation="h", y=-0.25))
-    st.plotly_chart(fig2, width="stretch")
-    cur = sens[sens.clima == ss.clima]
-    umbral = cur[cur.npt > 0.01]
-    st.markdown(f"Con clima **{ss.clima.lower()}** y sin actuar, el NPT aparece a partir de "
-                f"**{int(umbral.dist.min())} km** (primera etapa afectada: {umbral.iloc[0].etapa})."
-                if not umbral.empty else f"Con clima **{ss.clima.lower()}** no hay NPT en todo el rango de 50 a 300 km.")
-with tab3:
-    vista = base[0].assign(inicio_prog=base[0].prog_h.map(hora), inicio_real=base[0].real_h.map(hora)).round(1)
-    st.dataframe(vista[["etapa", "inicio_prog", "inicio_real", "espera_h", "npt_alim_h", "margen_100", "margen_4070", "ritmo_th"]],
-                 width="stretch", hide_index=True)
-
-st.subheader("Preguntale al asistente")
-if q := st.chat_input("Ej.: ¿si se corta la ruta, qué etapa frena primero?"):
-    ctx = (f"Hora de decisión {hora(ss.ahora)}; distancia {ss.dist} km; clima {ss.clima}; demora convoy {ss.demora} h; "
-           f"pala+cinta {pala} t/h.\nAcciones: {acciones}\nEtapas sin acción:\n{vista.head(12).to_csv(index=False)}")
-    with st.chat_message("user"):
-        st.write(q)
-    with st.chat_message("assistant"):
-        st.write(preguntar(q, ctx, ia))
-st.caption("Datos ficticios para la demo.")
+st.markdown('<div style="font-size:11px;color:#64748b;margin-top:6px">SandOps · Vaca Muerta Build 2026 · Desafío L07 · '
+            'Todos los datos, camiones y costos son SIMULADOS para la demostración.</div>', unsafe_allow_html=True)
