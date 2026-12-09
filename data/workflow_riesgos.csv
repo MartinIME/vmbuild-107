@@ -1,0 +1,7 @@
+contingencia,tipo,tramo,probabilidad,inicio_h,duracion_h,fuente
+Clima,lluvia,S4,0.35,6,14,Pronóstico + histórico de lluvias
+Clima,viento,,0.25,3,8,Pronóstico de ráfagas
+Rutas,corte,S3,0.2,4,10,Noticias: protesta anunciada en RP 17
+Rutas,corte,S1,0.12,2,8,Histórico de piquetes en acceso a Añelo
+Paro,paro,,0.15,10,36,Noticias: Camioneros evalúa medida de fuerza
+Paro,paro,,0.1,18,24,Rumor de paro regional

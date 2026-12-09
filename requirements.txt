@@ -1,4 +1,5 @@
-streamlit>=1.45
+streamlit==1.68.0
 pandas
 plotly
 anthropic
+requests

@@ -194,7 +194,7 @@ def respuestas(prog, cams, ev, ch):
                 if pic:
                     costo += COSTO_PICADA * sum(1 for c in sim["arr"] if c.get("picada"))
                 tot = costo + sim["npt"] * ch
-                a = {"nombre": " + ".join(combo), "cant": cant, "npt": sim["npt"], "costo_log": costo,
+                a = {"nombre": " + ".join(combo), "cant": cant, "npt": sim["npt"], "costo_log": costo, "extra": extra, "pic": pic,
                      "costo_npt": sim["npt"] * ch, "total": tot, "sim": sim}
                 if mejor is None or tot < mejor["total"] - 1:
                     mejor = a
@@ -238,3 +238,93 @@ def anticipar(ev, horas):
 
 def usd(x):
     return "USD " + f"{x:,.0f}".replace(",", ".")
+
+
+# ---------------------------------------------------------------- entradas (OpenWells, lecciones, workflow)
+def leer_entradas(plan=None, hist=None, lecc=None, wf=None):
+    from pathlib import Path
+    d = Path(__file__).parent / "data"
+    return (pd.read_csv(plan or d / "openwells_plan_pad.csv"), pd.read_csv(hist or d / "openwells_historico.csv"),
+            pd.read_csv(lecc or d / "lecciones_aprendidas.csv"), pd.read_csv(wf or d / "workflow_riesgos.csv"))
+
+
+def programa_plan(plan):
+    return pd.DataFrame({"etapa": plan.etapa, "pozo": plan.pozo, "inicio": plan.inicio_plan_h.astype(float)})
+
+
+def evento(row):
+    ini, fin = float(row.inicio_h), float(row.inicio_h + row.duracion_h)
+    if row.tipo in ("lluvia", "viento"):
+        return {"clima": {"tipo": row.tipo, "ini": ini, "fin": fin}}
+    if row.tipo == "corte":
+        return {"corte": {"tramo": row.tramo, "ini": ini, "fin": fin}}
+    return {"paro": (ini, fin)}
+
+
+def peores(prog, cams, wf, ch):
+    """Peor condición de cada contingencia según el workflow de riesgos."""
+    out = {}
+    for cont in ("Clima", "Rutas", "Paro"):
+        cand = []
+        for r in wf[wf.contingencia == cont].itertuples():
+            e = evento(r)
+            base, alts = respuestas(prog, cams, e, ch)
+            cand.append((base["npt"], r, e, base, alts))
+        if not cand:
+            continue
+        npt, r, e, base, alts = max(cand, key=lambda x: x[0])
+        b = alts[0] if alts else None
+        out[cont] = {"fila": r._asdict(), "ev": e, "npt": npt, "perdida": base["costo"],
+                     "npt_resp": b["npt"] if b else npt, "ganado": (base["costo"] - b["total"]) if b else 0.0,
+                     "resp": b["nombre"] if b else "—"}
+    return out
+
+
+def combinar(evs):
+    e = {}
+    for x in evs:
+        e.update(x)
+    return e
+
+
+COSTO_STANDBY_ALLEN = 15_000      # contrato marco de planta de contingencia en standby (por pad)
+
+
+def propuestas(prog, cams, W, ch):
+    """Tres respuestas al peor escenario combinado: conservadora, normal y optimista."""
+    base, alts = respuestas(prog, cams, W, ch)
+    pic_ok = bool(W.get("corte") and W["corte"]["tramo"] in ("S2", "S3"))
+    # optimista: monitoreo y reacción mínima (solo desvío si hay corte en RP 7/RP 17)
+    so = simular(prog, cams, W, picada=pic_ok)
+    co = COSTO_PICADA * sum(1 for c in so["arr"] if c.get("picada"))
+    opt = {"nombre": "Optimista", "lema": "Monitorear y reaccionar", "npt": so["npt"], "costo_log": co, "sim": so,
+           "acciones": ["Seguir el workflow de riesgos y reaccionar cuando el evento ocurre"] +
+                       (["Desviar por la picada alternativa si se corta RP 7 / RP 17"] if pic_ok else []) +
+                       ["Absorber el NPT dentro del margen contractual"]}
+    # normal: la mejor respuesta del motor
+    b = alts[0] if alts else None
+    if b:
+        acc = []
+        for k, n in b["cant"].items():
+            acc.append(f"Despacho anticipado de {n} camiones desde Añelo" if k.startswith("Despacho") else
+                       f"Activar planta Allen: {n} camiones" if k.startswith("Planta") else "Desvío por picada alternativa")
+        nor = {"nombre": "Normal", "lema": "Respuesta optimizada", "npt": b["npt"], "costo_log": b["costo_log"], "sim": b["sim"],
+               "acciones": acc}
+        extra, pic = b["extra"], b["pic"]
+    else:
+        nor = {**opt, "nombre": "Normal", "lema": "Respuesta optimizada"}
+        extra, pic = [], pic_ok
+    # conservadora: blindar el pad -> 8 etapas de pile + Allen en standby + la respuesta normal
+    allen_sb = _extra("allen", 12, 0.5, ALLEN_H)
+    sc = simular(prog, cams, W, list(extra) + allen_sb, pic, stock_etapas=8)
+    cc = nor["costo_log"] + 4 * math.ceil(TON_ETAPA / CAMION_T) * COSTO_ADELANTO + COSTO_STANDBY_ALLEN + 12 * COSTO_ALLEN
+    con = {"nombre": "Conservadora", "lema": "Blindar el pad", "npt": sc["npt"], "costo_log": cc, "sim": sc,
+           "acciones": ["Llevar el pile a 8 etapas de autonomía (+1.040 t)", "Planta Allen en standby con 12 camiones",
+                        *nor["acciones"][:2]]}
+    for p in (con, nor, opt):
+        p["costo_npt"] = p["npt"] * ch
+        p["total"] = p["costo_npt"] + p["costo_log"]
+        p["ahorro"] = base["costo"] - p["total"]
+        p["etapas_afectadas"] = int((p["sim"]["etapas"].npt > 0.01).sum())
+        p["fin_h"] = float(p["sim"]["etapas"].fin.max())
+    return base, [con, nor, opt]
